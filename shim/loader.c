@@ -74,6 +74,31 @@ static int magic_ok(const char *m)
 	return 1;
 }
 
+/*
+ * With a version 3 boot image (OnePlus larry) ABL puts the vendor ramdisk first and ours right
+ * behind it, with no alignment: look for the magic, then move the payload down to a 16-byte
+ * boundary (over the end of the vendor ramdisk, which nothing here uses).
+ */
+#define SEARCH_MAX		0x4000000UL	/* 64 MiB */
+static uint64_t find_payload(uint64_t start, uint64_t *end)
+{
+	if (magic_ok((const char *)start))
+		return start;
+	for (uint64_t a = start; a + sizeof(struct payload) < *end && a - start < SEARCH_MAX; a++) {
+		if (*(volatile const char *)a != 'V' || !magic_ok((const char *)a))
+			continue;
+		uint64_t to = a & ~15UL, n = *end - a;
+		if (to != a && to >= start) {
+			for (uint64_t i = 0; i < n; i++)
+				*(volatile uint8_t *)(to + i) = *(volatile const uint8_t *)(a + i);
+			*end = to + n;
+			return to;
+		}
+		return a;
+	}
+	return start;
+}
+
 typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
 
 const char *loader_boot(uintptr_t dtb)
@@ -85,6 +110,8 @@ const char *loader_boot(uintptr_t dtb)
 		return "no initrd in /chosen";
 	con_hex2("INITRD", "lo=", rd_start, "hi=", rd_end);
 
+	rd_start = find_payload(rd_start, &rd_end);
+	con_hex2("PAYLOAD", "lo=", rd_start, "hi=", rd_end);
 	const struct payload *p = (const struct payload *)rd_start;
 	if (!magic_ok(p->magic))
 		return "no VEUXXNU payload";
