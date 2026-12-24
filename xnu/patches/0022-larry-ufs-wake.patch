@@ -1,0 +1,40 @@
+diff --git a/bsd/dev/veux_ufs.c b/bsd/dev/veux_ufs.c
+index 1371324..25c4634 100644
+--- a/bsd/dev/veux_ufs.c
++++ b/bsd/dev/veux_ufs.c
+@@ -463,6 +463,27 @@ ufs_take_over_host(void)
+ 	return 0;
+ }
+ 
++/*
++ * Some bootloaders (OnePlus larry) leave the storage device in its power-down
++ * mode: ask the UFS device well-known LUN for the active mode first (START STOP
++ * UNIT, power condition 1). Harmless when the device is active already.
++ */
++static int
++ufs_wake(void)
++{
++	static const uint8_t cdb[6] = { 0x1b, 0, 0, 0, 1 << 4, 0 };
++	uint8_t lun = su.lun;
++	int error = 0;
++
++	su.lun = 0xd0;
++	/* The first command may report a unit attention. */
++	for (int i = 0; i < 3 && (error = ufs_scsi(cdb, sizeof(cdb), 0, false)); i++) {
++	}
++	su.lun = lun;
++	printf("VEUX UFS: wake: %d\n", error);
++	return error;
++}
++
+ static int
+ veux_ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+ {
+@@ -700,6 +721,7 @@ veux_ufs_init(void)
+ 	lck_mtx_lock(&veux_ufs_lock);
+ 	error = ufs_take_over_host();
+ 	if (!error) {
++		(void)ufs_wake();
+ 		static const uint8_t tur[6] = { 0x00 };
+ 		/* The first command after the bootloader may report a unit attention. */
+ 		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
