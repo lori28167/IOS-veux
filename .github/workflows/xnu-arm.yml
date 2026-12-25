@@ -18,7 +18,7 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
   push:
-    branches: [main]
+    branches: [main, larry]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu-arm.yml"
@@ -82,7 +82,10 @@ jobs:
           DEVELOPER_DIR: ${{ env.DEVELOPER_DIR }}
         run: |
           set -euxo pipefail
-          brew install jq gum bash cmake ninja
+          # Those the runner has already are not built again.
+          need=(gum bash)
+          for t in jq cmake ninja; do command -v "$t" || need+=("$t"); done
+          brew install "${need[@]}"
           # build.sh puts Homebrew's bin on PATH: /opt/homebrew on Apple Silicon.
           for d in "$(brew --prefix)/bin" /usr/local/bin; do
             sudo mkdir -p "$d"
@@ -143,12 +146,24 @@ jobs:
           file out/kernel/* || true
 
       - uses: actions/upload-artifact@v4
+        id: upload1
         if: success()
+        continue-on-error: true
         with:
           name: veux-kernel
           path: out/kernel/
           if-no-files-found: error
           retention-days: 30
+
+      - name: Upload again (GitHub's artifact service sometimes times out)
+        if: success() && steps.upload1.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: veux-kernel
+          path: out/kernel/
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
 
       - name: Package build tree for local compiles
         if: always()
