@@ -1,0 +1,512 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 4c1304d..3f069f9 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,6 +108,7 @@ bsd/dev/veux_ufs.c			standard
+ bsd/dev/veux_sample.c			standard
+ bsd/dev/veux_keys.c			standard
+ bsd/dev/veux_touch.c			standard
++bsd/dev/larry_touch.c			standard
+ bsd/dev/veux_spmi.c			standard
+ bsd/dev/veux_usb.c			standard
+ bsd/dev/veux_bt.c			standard
+diff --git a/bsd/dev/larry_touch.c b/bsd/dev/larry_touch.c
+new file mode 100644
+index 0000000..287461f
+--- /dev/null
++++ b/bsd/dev/larry_touch.c
+@@ -0,0 +1,450 @@
++/*
++ * Novatek NT36672C in-cell touch controller of the OnePlus Nord CE 3 Lite 5G (larry), on SPI.
++ *
++ * The controller has no flash: its firmware is loaded into its SRAM here at every start. It is the
++ * phone's own, from its stock device tree, put into ADT /chosen "larry-touch-fw" by tools/mkpayload.py
++ * --touchfw (never committed). Without that property this driver does nothing and veux_touch.c runs.
++ *
++ * SPI is bit-banged on the TLMM pins (mode 0): the serial engine's FIFO is disabled by the bootloader's
++ * firmware, as on veux. The reset line (GPIO 21) is shared with the display, so it is only held high.
++ *
++ * larrytouchtest=N: before the root disk is looked for, start the controller and print touches for N
++ * seconds. Needs no iOS and writes nothing to storage.
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++extern void veux_touch_report(uint32_t mask, const int *x, const int *y);	/* bsd/dev/veux_touch.c */
++bool larry_touch_present(void);
++bool larry_touch_start(void);
++void larry_touch_test(void);
++
++#define TLMM_PA         0x00500000u
++#define TLMM_SIZE       0x18000u		/* pins 0 to 23 */
++#define PIN_MISO        0u
++#define PIN_MOSI        1u
++#define PIN_CLK         2u
++#define PIN_CS          3u
++#define PIN_RESET       21u
++#define CFG(p)          ((p) * 0x1000u)
++#define IO(p)           (CFG(p) + 4u)
++#define CFG_OUT         0x280u			/* GPIO function, output, 6 mA, no pull */
++
++#define NVT_EVENT_BUF   0x22d00u
++#define NVT_HOST_CMD    (NVT_EVENT_BUF | 0x50u)
++#define NVT_RESET_STATE (NVT_EVENT_BUF | 0x60u)
++#define NVT_FWINFO      (NVT_EVENT_BUF | 0x78u)
++#define NVT_CHIP_ID     0x1f64eu
++#define NVT_SWRST       0x3f0feu
++#define NVT_G_ILM_CRC   0x3f100u
++#define NVT_G_DLM_CRC   0x3f104u
++#define NVT_BOOT_RDY    0x3f10du
++#define NVT_ILM_LENGTH  0x3f118u
++#define NVT_ILM_DES     0x3f128u
++#define NVT_DLM_DES     0x3f12cu
++#define NVT_DLM_LENGTH  0x3f130u
++#define NVT_BLD_CRC_EN  0x3f30eu
++#define NVT_SPI_RD_FAST 0x3f310u
++
++#define FINGERS         10u
++#define POINT_LEN       6u
++#define REPORT_LEN      (FINGERS * POINT_LEN)
++#define CHUNK           4096u
++
++static struct {
++	vm_offset_t io;
++	const uint8_t *fw;
++	uint32_t fw_len;
++	bool started;
++	unsigned lost;
++} lt;
++static int lt_sleep_chan;
++
++static void
++lt_sleep(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&lt_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint32_t
++rd32(uint32_t off)
++{
++	return *(volatile uint32_t *)(lt.io + off);
++}
++
++static void
++wr32(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(lt.io + off) = v;
++}
++
++static uint32_t
++le32(const uint8_t *p)
++{
++	return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static void
++spi_begin(void)
++{
++	wr32(IO(PIN_CLK), 0);
++	wr32(IO(PIN_CS), 0);
++	(void)rd32(IO(PIN_CS));
++}
++
++static void
++spi_end(void)
++{
++	(void)rd32(IO(PIN_CLK));
++	wr32(IO(PIN_CS), 2);
++	(void)rd32(IO(PIN_CS));
++}
++
++static uint8_t
++spi_byte(uint8_t out)
++{
++	uint32_t in = 0;
++	for (int i = 7; i >= 0; i--) {
++		wr32(IO(PIN_MOSI), ((out >> i) & 1u) << 1);
++		wr32(IO(PIN_CLK), 0);
++		(void)rd32(IO(PIN_CLK));	/* the posted writes have reached the pins */
++		wr32(IO(PIN_CLK), 2);
++		in = in << 1 | (rd32(IO(PIN_MISO)) & 1u);
++		wr32(IO(PIN_CLK), 0);
++	}
++	return (uint8_t)in;
++}
++
++static void
++nvt_page(uint32_t addr)
++{
++	spi_begin();
++	(void)spi_byte(0xff);
++	(void)spi_byte((uint8_t)(addr >> 15));
++	(void)spi_byte((uint8_t)(addr >> 7));
++	spi_end();
++}
++
++static void
++nvt_write(uint32_t addr, const uint8_t *data, uint32_t len)
++{
++	nvt_page(addr);
++	spi_begin();
++	(void)spi_byte((uint8_t)((addr & 0x7fu) | 0x80u));
++	while (len--) {
++		(void)spi_byte(*data++);
++	}
++	spi_end();
++}
++
++static void
++nvt_write1(uint32_t addr, uint8_t v)
++{
++	nvt_write(addr, &v, 1);
++}
++
++/* The page is set already. One dummy byte follows the address. */
++static void
++nvt_read_paged(uint8_t off, uint8_t *data, uint32_t len)
++{
++	spi_begin();
++	(void)spi_byte((uint8_t)(off & 0x7fu));
++	(void)spi_byte(0);
++	while (len--) {
++		*data++ = spi_byte(0);
++	}
++	spi_end();
++}
++
++static void
++nvt_read(uint32_t addr, uint8_t *data, uint32_t len)
++{
++	nvt_page(addr);
++	nvt_read_paged((uint8_t)addr, data, len);
++}
++
++static int
++nvt_find_chip(void)
++{
++	uint8_t id[7];
++	for (unsigned i = 0; i < 5; i++) {
++		nvt_write1(NVT_SWRST, 0x69);
++		lt_sleep(35);
++		nvt_write1(NVT_SPI_RD_FAST, 0);
++		nvt_read(NVT_CHIP_ID, id, sizeof(id));
++		if (id[0] == 0x0c && id[3] == 0x72 && id[4] == 0x66 && id[5] == 0x03) {
++			return 0;
++		}
++		lt_sleep(20);
++	}
++	printf("LARRY TOUCH: unknown chip %02x %02x %02x %02x %02x %02x %02x\n",
++	    id[0], id[1], id[2], id[3], id[4], id[5], id[6]);
++	return ENXIO;
++}
++
++/* One section of the firmware file; last is its length minus one, 0 for none. */
++static int
++nvt_load_part(uint32_t bin, uint32_t sram, uint32_t last)
++{
++	if (last == 0) {
++		return 0;
++	}
++	if (bin >= lt.fw_len || last >= lt.fw_len - bin) {
++		printf("LARRY TOUCH: bad firmware section %#x+%#x\n", bin, last);
++		return EINVAL;
++	}
++	uint32_t len = last + 1;
++	for (uint32_t done = 0; done < len;) {
++		uint32_t n = MIN(len - done, CHUNK);
++		nvt_write(sram + done, lt.fw + bin + done, n);
++		done += n;
++		lt_sleep(1);		/* let other threads run on this CPU */
++	}
++	return 0;
++}
++
++/*
++ * The file starts with a table: ILM and DLM as {file offset, SRAM address, length - 1}, their CRCs at 0x18
++ * and 0x1c, then from 0x30 up to the ILM entries of {SRAM address, length - 1, file offset, CRC}. Bit 4 of
++ * byte 0x28 says that its low nibble counts more such entries at the start of the DLM.
++ */
++static int
++nvt_load_firmware(void)
++{
++	const uint8_t *d = lt.fw;
++	uint8_t b[4];
++	uint32_t end = lt.fw_len >= 0x100 ? le32(d) : 0;
++	if (end < 0x30 || end > lt.fw_len || end % 16) {
++		printf("LARRY TOUCH: not a firmware image\n");
++		return EINVAL;
++	}
++	uint32_t dlm = le32(d + 12), overlays = (d[0x28] & 0x10) ? d[0x28] & 0xfu : 0;
++	if (dlm > lt.fw_len - 256) {
++		return EINVAL;
++	}
++	int error = nvt_find_chip();
++	for (uint32_t i = 0; i < 2 && !error; i++) {
++		error = nvt_load_part(le32(d + i * 12), le32(d + i * 12 + 4), le32(d + i * 12 + 8));
++	}
++	for (uint32_t p = 0x30; p < end && !error; p += 16) {
++		error = nvt_load_part(le32(d + p + 8), le32(d + p), le32(d + p + 4));
++	}
++	for (uint32_t i = 0; i < overlays && !error; i++) {
++		uint32_t p = dlm + i * 16;
++		error = nvt_load_part(le32(d + p + 8), le32(d + p), le32(d + p + 4));
++	}
++	if (error) {
++		return error;
++	}
++	nvt_write(NVT_ILM_DES, d + 4, 3);
++	nvt_write(NVT_ILM_LENGTH, d + 8, 3);
++	nvt_write(NVT_G_ILM_CRC, d + 0x18, 4);
++	nvt_write(NVT_DLM_DES, d + 16, 3);
++	nvt_write(NVT_DLM_LENGTH, d + 20, 3);
++	nvt_write(NVT_G_DLM_CRC, d + 0x1c, 4);
++	nvt_read(NVT_BLD_CRC_EN, b, 1);
++	nvt_write1(NVT_BLD_CRC_EN, (uint8_t)(b[0] | 0x80u));
++	nvt_write1(NVT_RESET_STATE, 0);
++	nvt_write1(NVT_HOST_CMD, 0xae);
++	nvt_write1(NVT_BOOT_RDY, 1);
++	unsigned i;
++	for (i = 0; i < 50; i++) {
++		lt_sleep(10);
++		nvt_read(NVT_RESET_STATE, b, 1);
++		if ((b[0] & 0xf0u) == 0xa0u) {
++			break;
++		}
++	}
++	if (i == 50) {
++		printf("LARRY TOUCH: firmware did not start (state %#x)\n", b[0]);
++		return ETIMEDOUT;
++	}
++	nvt_read(NVT_FWINFO, b, 4);
++	if ((uint8_t)(b[0] + b[1]) != 0xff) {
++		printf("LARRY TOUCH: bad firmware info %02x %02x\n", b[0], b[1]);
++		return EIO;
++	}
++	printf("LARRY TOUCH: firmware %#x running, %ux%u sensors\n", b[0], b[2], b[3]);
++	nvt_page(NVT_EVENT_BUF);	/* only events are read from now on */
++	return 0;
++}
++
++static int
++lt_bring_up(void)
++{
++	lt.io = ml_io_map(TLMM_PA, TLMM_SIZE);
++	if (!lt.io) {
++		return ENOMEM;
++	}
++	/* Each latch first, then the output enable. */
++	wr32(IO(PIN_RESET), 2);
++	wr32(CFG(PIN_RESET), CFG_OUT);
++	wr32(IO(PIN_CS), 2);
++	wr32(IO(PIN_CLK), 0);
++	wr32(IO(PIN_MOSI), 0);
++	wr32(CFG(PIN_MISO), 0);
++	wr32(CFG(PIN_MOSI), CFG_OUT);
++	wr32(CFG(PIN_CLK), CFG_OUT);
++	wr32(CFG(PIN_CS), CFG_OUT);
++	(void)rd32(CFG(PIN_CS));
++	lt_sleep(20);
++	int error = EIO;
++	for (unsigned i = 0; i < 3 && error; i++) {
++		uint64_t ns, t = mach_absolute_time();
++		error = nvt_load_firmware();
++		absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
++		printf("LARRY TOUCH: start: %d, %llu ms\n", error, ns / NSEC_PER_MSEC);
++	}
++	return error;
++}
++
++/* Read one report: true with the contacts (panel pixels), false when there is nothing valid in it. */
++static bool
++lt_read(uint32_t *mask, int *x, int *y)
++{
++	uint8_t b[REPORT_LEN];
++	nvt_read_paged(0, b, sizeof(b));
++	unsigned bad = 0;
++	while (bad < POINT_LEN && (b[bad] == 0xfd || b[bad] == 0xfe || b[bad] == 0x77)) {
++		bad++;
++	}
++	if (bad == POINT_LEN) {
++		/* It crashed, or the panel was reset: its SRAM is empty. */
++		if (++lt.lost >= 3) {
++			lt.lost = 0;
++			printf("LARRY TOUCH: firmware lost, loading it again\n");
++			if (nvt_load_firmware()) {
++				lt_sleep(1000);
++			}
++			*mask = 0;
++			return true;
++		}
++		return false;
++	}
++	lt.lost = 0;
++	*mask = 0;
++	for (unsigned i = 0; i < FINGERS; i++) {
++		const uint8_t *p = b + i * POINT_LEN;
++		unsigned id = p[0] >> 3, state = p[0] & 7u;
++		if (id == 0 || id > FINGERS || (state != 1 && state != 2)) {
++			continue;
++		}
++		/* Quarter pixels. */
++		unsigned px = ((unsigned)p[1] << 8 | p[2]) / 4, py = ((unsigned)p[3] << 8 | p[4]) / 4;
++		if (px >= 1080 || py >= 2400) {
++			continue;
++		}
++		x[id - 1] = (int)px;
++		y[id - 1] = (int)py;
++		*mask |= 1u << (id - 1);
++	}
++	return true;
++}
++
++static void
++lt_thread(__unused void *arg, __unused wait_result_t result)
++{
++	int x[FINGERS] = {0}, y[FINGERS] = {0};
++	uint32_t mask;
++	unsigned delay_s = 3;
++	(void)PE_parse_boot_argn("veuxtouchdelay", &delay_s, sizeof(delay_s));
++	lt_sleep(delay_s * 1000u);
++	if (lt_bring_up() == 0) {
++		for (;;) {
++			if (lt_read(&mask, x, y)) {
++				veux_touch_report(mask, x, y);
++			}
++			lt_sleep(8);
++		}
++	}
++	printf("LARRY TOUCH: stopped\n");
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++bool
++larry_touch_present(void)
++{
++	DTEntry chosen;
++	void const *fw = NULL;
++	unsigned int size = 0;
++	if (lt.fw == NULL && SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++	    SecureDTGetProperty(chosen, "larry-touch-fw", &fw, &size) == kSuccess && size >= 0x100) {
++		lt.fw = (const uint8_t *)fw;
++		lt.fw_len = size;
++	}
++	return lt.fw != NULL;
++}
++
++/* Called by veux_touch_init(); false when this is not a larry. */
++bool
++larry_touch_start(void)
++{
++	thread_t thread;
++	if (!larry_touch_present()) {
++		return false;
++	}
++	if (!lt.started) {
++		lt.started = true;
++		if (kernel_thread_start(lt_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		} else {
++			printf("LARRY TOUCH: no thread\n");
++		}
++	}
++	return true;
++}
++
++void
++larry_touch_test(void)
++{
++	unsigned seconds = 0;
++	(void)PE_parse_boot_argn("larrytouchtest", &seconds, sizeof(seconds));
++	if (seconds == 0) {
++		return;
++	}
++	if (!larry_touch_present()) {
++		printf("LARRY TOUCH: no firmware in the ADT (mkpayload --touchfw)\n");
++		return;
++	}
++	int error = lt_bring_up();
++	if (error == 0) {
++		printf("\n=== LARRY TOUCH TEST: touch the screen, %u seconds ===\n\n", seconds);
++		int x[FINGERS] = {0}, y[FINGERS] = {0};
++		uint32_t mask, last = 0;
++		uint64_t end, next = 0;
++		clock_interval_to_deadline(seconds, NSEC_PER_SEC, &end);
++		while (mach_absolute_time() < end) {
++			if (lt_read(&mask, x, y) && (mask != last || (mask && mach_absolute_time() >= next))) {
++				if (mask == 0) {
++					printf("touch: released\n");
++				}
++				for (unsigned i = 0; i < FINGERS; i++) {
++					if (mask & (1u << i)) {
++						printf("touch: finger %u  x %4d  y %4d\n", i + 1, x[i], y[i]);
++					}
++				}
++				last = mask;
++				clock_interval_to_deadline(200, NSEC_PER_MSEC, &next);
++			}
++			lt_sleep(8);
++		}
++	}
++	printf("\n=== LARRY TOUCH TEST: end (%d) ===\n", error);
++	lt_sleep(error ? 30000 : 1000);
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/bsd/dev/veux_touch.c b/bsd/dev/veux_touch.c
+index 83f62d7..70f005d 100644
+--- a/bsd/dev/veux_touch.c
++++ b/bsd/dev/veux_touch.c
+@@ -1139,6 +1139,15 @@ touch_report(uint32_t mask, const int *x, const int *y)
+ 	st.active = mask;
+ }
+ 
++/* For bsd/dev/larry_touch.c: panel pixels, one bit of mask per contact. */
++void veux_touch_report(uint32_t mask, const int *x, const int *y);
++
++void
++veux_touch_report(uint32_t mask, const int *x, const int *y)
++{
++	touch_report(mask, x, y);
++}
++
+ /*
+  * Sensor coordinate range (boot-args veuxtouchrawx/y), scaled to 1080x2400.
+  * The veux GT9896 reports in 1/8 pixel: maxima seen on the phone 8638 x 19198.
+@@ -1506,6 +1515,10 @@ veux_touch_init(void)
+ 		printf("VEUX TOUCH: disabled (veuxtouch=0)\n");
+ 		return;
+ 	}
++	extern bool larry_touch_start(void);    /* bsd/dev/larry_touch.c: its firmware is in the ADT */
++	if (larry_touch_start()) {
++		return;
++	}
+ 	kern_return_t kr = kernel_thread_start(touch_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/bsd/dev/veux_ufs.c b/bsd/dev/veux_ufs.c
+index 25c4634..0dccba9 100644
+--- a/bsd/dev/veux_ufs.c
++++ b/bsd/dev/veux_ufs.c
+@@ -933,6 +933,8 @@ int
+ veux_ufs_rootdev(dev_t *dev)
+ {
+ 	if (!su.ready) {
++		extern void larry_touch_test(void);     /* larrytouchtest=N, bsd/dev/larry_touch.c */
++		larry_touch_test();
+ 		int error = veux_ufs_init();
+ 		if (error) {
+ 			return error;

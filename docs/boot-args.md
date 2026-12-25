@@ -54,6 +54,7 @@ Values are numbers unless said otherwise; "default" is the value when the boot-a
 | --- | --- | --- |
 | `veuxtouchrawx=N veuxtouchrawy=N` | 8640, 19200 | the touch controller's coordinate range |
 | `veuxtouch=0` | 1 | no touch |
+| `larrytouchtest=N` | 0 | OnePlus larry: before the root disk is looked for, print touches for N seconds (needs no iOS) |
 | `veuxtouchdelay=N` | 3 | seconds after boot before touch starts |
 | `veuxkeys=0` | 1 | no buttons (Power, Volume) |
 | `veuxtorchlevel=N` | 48 | torch brightness, 1–127 (Volume up + Volume down toggles the torch) |
