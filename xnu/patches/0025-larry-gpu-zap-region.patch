@@ -1,0 +1,16 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+index 900007f..982e93c 100644
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -1357,7 +1357,10 @@ gpu_zap_try(vm_offset_t gpu)
+ 		return;
+ 	}
+ 	gpu_smmu_dump("before zap");
+-	bool ok = veux_pas_load("gpu zap", 13, (const uint8_t *)fw, fwsize, 0x8b61a000ull, 0x2000);
++	/* gpu_micro_code is elsewhere on the OnePlus larry (its own reserved-memory; 0x8b61a000 is plain RAM there). */
++	extern bool larry_touch_present(void);  /* bsd/dev/larry_touch.c */
++	uint64_t region = larry_touch_present() ? 0x8aa1a000ull : 0x8b61a000ull;
++	bool ok = veux_pas_load("gpu zap", 13, (const uint8_t *)fw, fwsize, region, 0x2000);
+ 	printf("VEUX GPU: zap shader %s; secvid_trust=%#x\n", ok ? "loaded" : "NOT loaded", gpu_rd(gpu, 0xf400u * 4u));
+ 	gpu_smmu_dump("after zap");
+ 	if (!ok || !gpu_stage(12, "cp set secure mode 0")) {

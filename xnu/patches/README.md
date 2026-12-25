@@ -68,5 +68,6 @@ Comments in the sources still name them by older numbers (`0020-stage-bearssl.sh
 | 0022 | larry: UFS wake | OnePlus Nord CE 3 Lite 5G: its bootloader leaves the storage asleep; START STOP UNIT first. Seen on the phone: the partition table is read. |
 | 0023 | larry: touch | The NT36672C touch controller on software SPI (`larry_touch.c`), firmware from the ADT (`mkpayload.py --touchfw`); `larrytouchtest=N`. Not yet seen on the phone. |
 | 0024 | larry: keys | The volume keys are wired the other way round on larry; no torch on Volume up + Volume down there. Not yet seen on the phone. |
+| 0025 | larry: GPU zap region | TrustZone's reserved region for the GPU's zap shader is at 0x8aa1a000 on larry. Not yet seen on the phone. |
 
 Steps 0022-0042 (13/12/2026: default boot-args, CommCenter, Metal in every app, CPU and GPU governors, panel sleep, tap to wake, usbmux, charging, the ADSP and modem sooner, video, wallpapers, brightness) are merged into their components: 0003 platform (defaults), 0008 storage and firmware (ADSP/modem timing), 0012 input, 0013 display, 0014 battery/thermal (CPU governor), 0015 usb, 0016 rpm, 0018 gpu, 0019 modem and adsp, 0021 wifi and networking. Applied to the base, the 21 patches give the source of k130 + 0042. Each step is described in notes.md (13/12/2026 late).
