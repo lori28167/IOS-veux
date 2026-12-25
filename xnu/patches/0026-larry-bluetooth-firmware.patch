@@ -1,0 +1,39 @@
+diff --git a/bsd/dev/veux_bt.c b/bsd/dev/veux_bt.c
+index ca0bde6..a185385 100644
+--- a/bsd/dev/veux_bt.c
++++ b/bsd/dev/veux_bt.c
+@@ -662,11 +662,22 @@ extern void veux_bt_publish_early(const uint8_t address[6]);
+ static uint8_t bt_early_kind;	/* 0 none, 1 the NVM's, 2 random */
+ static const uint8_t qca_default[6] = {0x00, 0x00, 0x00, 0x00, 0x5a, 0xad};
+ 
++/*
++ * The OnePlus larry has a real WCN3990 (veux a WCN3988): its files in bluetooth_a are crbtfw21.tlv and
++ * crnv21.bin, the ones Linux loads on it.
++ */
++static bool
++bt_larry(void)
++{
++	extern bool larry_touch_present(void);  /* bsd/dev/larry_touch.c */
++	return larry_touch_present();
++}
++
+ static void
+ bt_early_address(void)
+ {
+ 	uint8_t a[6] = {0};
+-	uint32_t size = veux_fat_open("bluetooth_a") == 0 ? bt_fw_load("image/apnv10.bin") : 0;
++	uint32_t size = veux_fat_open("bluetooth_a") == 0 ? bt_fw_load(bt_larry() ? "image/crnv21.bin" : "image/apnv10.bin") : 0;
+ 	for (uint32_t off = 4; off + 12u + 6u <= size && bt_early_kind == 0; off++) {
+ 		const uint8_t *h = bt_fw + off;
+ 		if (h[0] != 2 || h[1] != 0 || h[2] != 6 || h[3] != 0) {
+@@ -918,6 +929,10 @@ bt_firmware(void)
+ 	char patch[32], nvm[32];
+ 	snprintf(patch, sizeof(patch), "image/apbtfw%02x.tlv", nn);
+ 	snprintf(nvm, sizeof(nvm), "image/apnv%02x.bin", nn);
++	if (bt_larry()) {
++		strlcpy(patch, "image/crbtfw21.tlv", sizeof(patch));
++		strlcpy(nvm, "image/crnv21.bin", sizeof(nvm));
++	}
+ 	if (veux_fat_open("bluetooth_a")) {
+ 		return;
+ 	}
